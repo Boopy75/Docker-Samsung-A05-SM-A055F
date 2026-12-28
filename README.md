@@ -1,6 +1,8 @@
 # Samsung Galaxy A05 → Headless Docker Server
 
-Turn a Samsung Galaxy A05 (SM‑A055F, MediaTek Helio G85) into a **reboot‑proof, SSH‑accessible Docker + Compose host** running on **stock Android 15** with a custom‑configured GKI kernel — **no custom ROM, no firmware downgrade, no brick risk, and fully revertible to stock.**
+Turn a Samsung Galaxy A05 (SM‑A055F, MediaTek Helio G85) into a **reboot‑proof, SSH‑accessible Docker + Compose host** running on **stock Android 15** with a custom‑configured GKI kernel — **no custom ROM, no firmware downgrade, and the firmware can be restored to stock.**
+
+> **Permanent side effect:** running custom binaries normally trips Samsung's Knox warranty fuse. Restoring stock firmware does not reset it.
 
 > **Status:** working. Containers run, pull from Docker Hub, and reach the internet. Docker + Compose auto‑start on boot; you `ssh` in and use `docker` / `docker compose` directly.
 
@@ -13,14 +15,14 @@ Turn a Samsung Galaxy A05 (SM‑A055F, MediaTek Helio G85) into a **reboot‑pro
 | **Device** | Samsung Galaxy A05, **SM‑A055F/DS** (device `a05m`) |
 | **SoC** | MediaTek Helio G85 (`mt6768`), arm64‑v8a, 4 GB RAM |
 | **OS** | Stock Android 15, kernel **6.6.89‑android15 (GKI 2.0)** |
-| **Built against** | firmware `A055FXXSHDZF1` (binary 8) → kernel string `6.6.89-android15-8-abA055FXXSHDZF1-4k` |
-| **Result** | rooted (Magisk) + AVB‑off, Termux/OpenSSH, Debian chroot, **Docker 26.1.5 + Compose v2**, host‑mode networking, boot autostart, ~70 % battery cap |
+| **Built against** | firmware `A055FXXSHDZF1` (bootloader revision `H` = 17) → kernel string `6.6.89-android15-8-abA055FXXSHDZF1-4k` |
+| **Result** | rooted (Magisk) + AVB‑off, Termux/OpenSSH, Debian root, **Docker 26.1.5 + Compose v2**, host‑mode networking, boot autostart, ~70 % battery cap |
 
 **Why a custom kernel?** Docker needs Linux namespaces/IPC that Google's GKI base ships **disabled** (`CONFIG_PID_NS`, `CONFIG_IPC_NS`, `CONFIG_POSIX_MQUEUE`). These can't be enabled from userspace — they must be compiled into the kernel `Image`. Everything else rides on top.
 
 **Two decisions that make it work on a phone:**
 - Rebuild only the **kernel `Image`**; keep every stock vendor partition → WiFi/BT/etc. keep working, and the kernel version string is kept **byte‑identical** to stock so signed vendor `.ko` modules still load.
-- Run Docker in a **real Debian chroot** with **cgroup v2** (eBPF device control) and **host‑mode networking** → avoids the exact kernel configs and firewall paths that don't work on Android.
+- Run Docker with **Debian as its real root** (`pivot_root` in a private mount namespace) with **cgroup v2** (eBPF device control) and **host‑mode networking** → avoids the exact kernel configs and firewall paths that don't work on Android.
 
 ---
 
@@ -142,6 +144,9 @@ Install both APKs, open **Termux** once (it bootstraps), then in the Termux term
 pkg update -y && pkg install -y openssh proot-distro
 mkdir -p ~/.ssh && echo "ssh-ed25519 AAAA... you@host" >> ~/.ssh/authorized_keys
 chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys
+# required: lets the boot service start sshd inside the app (working DNS)
+mkdir -p ~/.termux && echo "allow-external-apps=true" >> ~/.termux/termux.properties
+termux-reload-settings
 sshd                                       # listens on port 8022
 ```
 Connect: `ssh -p 8022 <termux-user>@<phone-ip>` (user from `whoami`, e.g. `u0_a262`).
@@ -157,12 +162,13 @@ adb shell su -c 'magisk --sqlite "INSERT OR REPLACE INTO policies \
 
 ## 9. Phase 4 — Debian chroot + Docker
 
-Install a Debian rootfs, then Docker + Compose into it (we run it as a **real chroot**, not proot):
+Install a Debian rootfs, then Docker + Compose into it (we run it as a **real root**, not proot).
+**First set `DNS1` / `DNS2` / `DNS_SEARCH`** at the top of `device/install-docker.sh` and `device/start-docker.sh` (see [DNS](#dns)); the installer refuses to run with the placeholders.
 ```bash
 # in Termux:
 proot-distro install debian
 # then, as root (over SSH or adb):
-device/install-docker.sh          # docker.io + fuse-overlayfs + iptables-legacy + Compose v2
+device/install-docker.sh          # docker.io + docker-cli + fuse-overlayfs + iptables-legacy + Compose v2
 ```
 
 ---
@@ -184,7 +190,7 @@ cp device/docker-wrapper.sh "$TU" && chmod 755 "$TU" \
 /data/adb/docker/start-docker.sh
 ```
 
-- **`device/start-docker.sh`** — idempotent chroot bring‑up + `dockerd`. Every non‑obvious flag is required on Android:
+- **`device/start-docker.sh`** — idempotent bring‑up of `dockerd` with Debian as its root. Every non‑obvious flag is required on Android:
 
   | Flag / step | Why |
   |---|---|
@@ -192,9 +198,9 @@ cp device/docker-wrapper.sh "$TU" && chmod 755 "$TU" \
   | fresh `cgroup2` mount | Android's hybrid layout makes Docker pick v1 and demand a *devices* cgroup we can't enable; a pure v2 view uses eBPF (`CGROUP_BPF` is on) |
   | `--storage-driver=fuse-overlayfs` | kernel `overlay2` won't mount on Android `/data` |
   | `iptables-legacy` (set in `install-docker.sh`) | the kernel has **no nftables** |
-  | `DOCKER_RAMDISK=1` | makes runc use `MS_MOVE`+chroot instead of `pivot_root` (blocked here) |
+  | `unshare -m` + `pivot_root` | makes Debian the real root of dockerd's mount namespace; with a plain `chroot`, `docker exec` lands in Android's root (footnote **[F]**) |
   | `--iptables=false --bridge=none` | host‑network mode — Android's netd firewall blocks bridge networking (footnote **[D]**) |
-  | `mount --bind $RD $RD` | so `/` is a real mountpoint, else runc errors on remount |
+  | `mount --bind $RD $RD` | so the Debian root is a real mountpoint, which `pivot_root` requires |
 
 - **`device/service.d/*.sh`** — Magisk `late_start` services (boot receivers are unreliable on Samsung). They start Docker, sshd, and the battery cap on every boot.
 - **`device/docker-wrapper.sh`** — so the SSH user runs `docker …` / `docker compose …` transparently.
@@ -239,3 +245,5 @@ Keep the firmware set (**BL + AP + CP + CSC**) as a revert kit. Fully stock: Dow
 - **[C] DNS under `su`.** Running `pkg`/`apt` as an app‑uid via `su` from adb fails name resolution (Android binds DNS to an app's network via fwmark). Fix: run inside the Termux app, or start sshd via Termux's `RUN_COMMAND` as root (see `device/service.d/start-sshd.sh`). A root **chroot** has working DNS.
 - **[D] Why not bridge networking.** Docker's bridge driver must create iptables chains, but Android's netd fills the `filter` table with ~69 rules and `iptables-legacy` rewrites the whole table, choking on them. Running dockerd in its own netns fixes that, but the uplink then dies on Android's fwmark policy routing (forwarded packets miss the `iif lo` rules), and the userspace fixes (`slirp4netns`, `pasta`) both need `USER_NS`, which we can't enable. `--network host` sidesteps all of it.
 - **[E] Build target.** The full `…_customer_modules_install` target fails on one incomplete vendor module (`gps_scp`). We build only the `…_kernel_aarch64.user` Image — a headless server needs none of the un‑buildable vendor modules, and stock modules keep loading thanks to the matched version string.
+
+- **[F] Why not a plain `chroot`.** Earlier versions ran dockerd in a `chroot` with `DOCKER_RAMDISK=1`. Containers started normally, but any process that joined one later (`docker exec`, health checks) landed in **Android's** root filesystem as root, with the phone's `/data` in reach. The symptom was a permanently `unhealthy` container reporting `/bin/sh: /healthcheck.sh: inaccessible or not found`. Running dockerd in its own mount namespace with `pivot_root` fixes both, and lets runc use its own `pivot_root`, so `DOCKER_RAMDISK` is no longer needed. Check with `docker exec <container> ls -d /system`: it should not exist.

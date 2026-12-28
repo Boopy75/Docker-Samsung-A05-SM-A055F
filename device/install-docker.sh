@@ -12,6 +12,7 @@ RD=/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs
 DNS1=192.0.2.1          # primary resolver
 DNS2=192.0.2.2          # secondary resolver (or repeat DNS1)
 DNS_SEARCH=lan          # internal search domain, or leave blank
+case "$DNS1 $DNS2" in *192.0.2.*) echo "set DNS1/DNS2 at the top of this script first" >&2; exit 1;; esac
 export DNS1 DNS2 DNS_SEARCH        # inherited through chroot for the daemon.json below
 
 setenforce 0 2>/dev/null
@@ -27,7 +28,7 @@ chroot "$RD" /bin/bash -c '
   export PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
-      docker.io fuse-overlayfs iptables iproute2 ca-certificates wget
+      docker.io docker-cli fuse-overlayfs iptables iproute2 ca-certificates wget
   # Samsung kernel has no nftables -> force the legacy iptables backend
   update-alternatives --set iptables  /usr/sbin/iptables-legacy
   update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
