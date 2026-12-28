@@ -8,6 +8,7 @@ set -euo pipefail
 
 ZIP="${1:-SM-A055F_15_Opensource.zip}"
 [ -f "$ZIP" ] || { echo "not found: $ZIP" >&2; exit 1; }
+ZIP="$(realpath "$ZIP")"      # we cd below, so a relative path would break
 
 mkdir -p "$HOME/a05" && cd "$HOME/a05"
 python3 - "$ZIP" <<'PY' | tar xz
